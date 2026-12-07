@@ -51,6 +51,7 @@ from pycbc.types import (
     zeros,
 )
 from pycbc.waveform.spa_tmplt import spa_distance
+from igwn_segments import segment, segmentlist
 
 logger = logging.getLogger(__name__)
 
@@ -203,6 +204,108 @@ def detect_loud_glitches(
         indices, numpy.array(mag[indices]), int(cluster_window * strain.sample_rate)
     )
     return [idx * strain.delta_t + strain.start_time for idx in indices[cluster_idx]]
+
+
+def apply_intermediate_gating(
+    strain,
+    glitch_times,
+    opt
+):
+    """
+    Apply gating to the input strain time series for the given glitch times,
+    based on window parameters given in opt.
+    This operation is intermediate and should be iteratively applied on
+    copied data to measure the impact of gating on the strain.
+
+    Parameters
+    ----------
+    strain : TimeSeries
+        Input strain time series to apply gating to.
+    glitch_times : list
+        List of times (in seconds) at which to apply gates.
+    gate_window : float
+        Half-width of the gate window (in seconds).
+    opt : object
+        Options object containing gating parameters.
+
+    Returns
+    -------
+    gated_strain : TimeSeries
+        The gated strain time series.
+    """
+    taper = opt.autogating_taper
+
+    gate_half_width = opt.autogating_width + taper
+
+    segments = segmentlist([segment(float(gt) - gate_half_width,
+                                    float(gt) + gate_half_width)
+                            for gt in glitch_times])
+    segments = segments.coalesce() # Join overlapping segments
+
+    for gate in segments:
+        t0, t1 = float(gate[0]), float(gate[1])
+        gate_time = (t1 + t0) / 2
+        window = (t1 - t0) / 2 - taper
+        strain = strain.gate(
+            gate_time,
+            window=window,
+            method=opt.gating_method,
+            copy=False,
+            taper_width=opt.autogating_taper
+        )
+    return strain, segments
+
+
+def apply_final_gating(
+    strain,
+    segments,
+    opt,
+    max_gate_length=10.0,
+):
+    """
+    Apply gating to the input strain time series for the given segments.
+    Segments must be returned by the intermediate gating function. This method
+    should be applied only once on the final strain.
+    Segments longer than the maximum allowed length are ignored.
+
+    Parameters
+    ----------
+    strain : TimeSeries
+        Input strain time series to apply gating to.
+    segments : list of Segment
+        igwn-segments.SegmentList containing the segments to gate.
+    opt : object
+        Options object containing gating parameters.
+
+    Returns
+    -------
+    gated_strain : TimeSeries
+        The gated strain time series.
+    """
+    taper = opt.autogating_taper
+
+    cnt = 0
+    for gate in segments:
+        t0, t1 = float(gate[0]), float(gate[1])
+        gate_time = (t1 + t0) / 2
+        window = (t1 - t0) / 2 - taper
+        if t1 - t0 >= opt.autogating_max_gate_length:
+            logger.warning("Gating window between %d and %d exceeds maximum "
+                           "allowed length of %d seconds. Ignoring.",
+                           t0, t1, opt.autogating_max_gate_length)
+            continue
+        strain = strain.gate(
+            gate_time,
+            window=window,
+            method=opt.gating_method,
+            copy=False,
+            taper_width=opt.autogating_taper
+        )
+        cnt += 1
+    logger.info('Autogating at %s', ': '.join("[%.3f, %.3f]"
+                % (float(segments[i][0]), float(segments[i][1]))
+                for i in range(cnt)))
+    return strain
 
 
 def from_cli(opt, dyn_range_fac=1, precision="single", inj_filter_rejector=None):
@@ -430,6 +533,9 @@ def from_cli(opt, dyn_range_fac=1, precision="single", inj_filter_rejector=None)
 
     if opt.autogating_threshold is not None:
         gating_info["auto"] = []
+        gated_strain = strain.copy()
+
+        gates = segmentlist()
         for _ in range(opt.autogating_max_iterations):
             glitch_times = detect_loud_glitches(
                 strain,
@@ -442,20 +548,14 @@ def from_cli(opt, dyn_range_fac=1, precision="single", inj_filter_rejector=None)
                 [gt, opt.autogating_width, opt.autogating_taper] for gt in glitch_times
             ]
             gating_info["auto"] += gate_params
-            for gate_time, gate_window, gate_taper in gate_params:
-                strain = strain.gate(
-                    gate_time,
-                    window=gate_window,
-                    method=opt.gating_method,
-                    copy=False,
-                    taper_width=gate_taper,
-                )
-            if len(glitch_times) > 0:
-                logger.info(
-                    "Autogating at %s", ", ".join([f"{gt:.3f}" for gt in glitch_times])
-                )
-            else:
+            if len(glitch_times) == 0:
                 break
+            else:
+                gated_strain, gates = apply_intermediate_gating(
+                        gated_strain, glitch_times, opt
+                    )
+
+        strain = apply_final_gating(strain, gates, opt)
 
     if opt.strain_high_pass:
         logger.info("Highpass Filtering")
@@ -816,6 +916,13 @@ def insert_strain_option_group(parser, gps_times=True):
         default="taper",
         help="Choose the method for gating. Default: `taper`",
         choices=["hard", "taper", "paint"],
+    )
+    data_reading_group.add_argument(
+        '--autogating-max-gate-length',
+        type=float,
+        metavar='SECONDS',
+        default=30.0,
+        help='Maximum length of a gating window.'
     )
     # Optional
     data_reading_group.add_argument(
@@ -1243,6 +1350,13 @@ def insert_strain_option_group_multi_ifo(parser, gps_times=True):
         default="taper",
         help="Choose the method for gating. Default: `taper`",
         choices=["hard", "taper", "paint"],
+    )
+    data_reading_group_multi.add_argument(
+        '--autogating-max-gate-length',
+        type=float,
+        metavar='SECONDS',
+        default=30.0,
+        help='Maximum length of a gating window.'
     )
 
     # Optional
